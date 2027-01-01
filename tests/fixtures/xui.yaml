@@ -1,0 +1,19 @@
+name: xge1-xui-files
+backup:
+  paths:
+    - /usr/local/x-ui
+    - /etc/x-ui
+    - /root/cert.crt
+    - /root/private.key
+  exclude:
+    - "*/xray-linux-*"
+    - "*/x-ui/x-ui"
+archive:
+  directory: /var/backup
+  keep: 7
+  compression: 5
+  password: "synthetic fixture only: replace through Vault"
+upload:
+  type: rclone
+  remote: "pcloud_website:/"
+  config: /etc/rclone/rclone.conf

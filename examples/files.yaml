@@ -1,0 +1,13 @@
+name: website-files
+backup:
+  paths:
+    - /var/www/example.com
+    - /etc/nginx
+  exclude:
+    - "*/cache/*"
+    - "*.tmp"
+archive:
+  directory: /bashbackup/backups
+  keep: 7
+  compression: 5
+  password: "CHANGE_ME_archive_password"

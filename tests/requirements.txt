@@ -1,0 +1,2 @@
+# Controller-only contract tests; BashBackup runtime does not require Python.
+jsonschema==4.25.1

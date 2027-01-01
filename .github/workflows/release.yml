@@ -2,38 +2,119 @@ name: Release
 
 on:
   push:
-    tags:
-      - '*'
+    branches: [master]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  validate-and-release:
-    name: Validate and release
-    runs-on: ubuntu-latest
+  test-and-package:
+    name: Test and package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
 
+      - name: Set up controller test Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Set up build-time Go for embedded dependency notices
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Install build and test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl jq unzip xz-utils mariadb-server mariadb-client
+          python -m pip install -r tests/requirements.txt
+
+      - name: Prepare checksum-pinned tools and redistribution notices
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: scripts/prepare-tools.sh "$TARGET_ARCH" "$RUNNER_TEMP/bashbackup-bundle"
+
+      - name: Validate Bash syntax and release tag
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          bash -n src/bb
+          bash -n install.sh
+          for script in scripts/*.sh; do bash -n "$script"; done
+          if [[ "$REF_TYPE" == tag ]]; then
+            [[ "$(src/bb --version)" == "BashBackup ${TAG#v}" ]]
+          fi
+
+      - name: Run credential, archive, database, offline-install and packaged-artifact regressions
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          BASHBACKUP_MARIADB_BASE: /usr
+          BASHBACKUP_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          export BASHBACKUP_BUNDLE="$RUNNER_TEMP/bashbackup-bundle"
+          export BASHBACKUP_YQ="$BASHBACKUP_BUNDLE/bin/yq"
+          export BASHBACKUP_7ZIP="$BASHBACKUP_BUNDLE/bin/7zz"
+          export BASHBACKUP_RCLONE="$BASHBACKUP_BUNDLE/bin/rclone"
+          export BASHBACKUP_XZ="$BASHBACKUP_BUNDLE/bin/xz"
+          python -m unittest discover -s tests -p 'test_*.py' -v
+
+      - name: Package reviewed release files and verify checksum
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          scripts/package-release.sh "$(src/bb --version | cut -d ' ' -f 2)" dist "$TARGET_ARCH" "$RUNNER_TEMP/bashbackup-bundle"
+          (cd dist && sha256sum --check bashbackup-*.tar.gz.sha256)
+
+      - name: Retain verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: bashbackup-release-${{ matrix.arch }}
+          path: |
+            dist/bashbackup-*.tar.gz
+            dist/bashbackup-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish tested architectures
+    needs: test-and-package
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Check out the tagged revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Validate Bash syntax
-        run: bash -n src/bb
+      - name: Download verified release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bashbackup-release-*
+          merge-multiple: true
+          path: dist
 
-      - name: Package release assets
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          package_name="bashbackup-${TAG}"
-          mkdir -p "dist/${package_name}"
-          install -m 0755 src/bb "dist/${package_name}/bb"
-          install -m 0644 README.md LICENSE "dist/${package_name}/"
-          tar --create --gzip --file "dist/${package_name}.tar.gz" --directory dist "${package_name}"
-          sha256sum "dist/${package_name}.tar.gz" > "dist/${package_name}.tar.gz.sha256"
-
+      - name: Verify downloaded assets
+        run: (cd dist && sha256sum --check bashbackup-*.tar.gz.sha256)
       - name: Build release notes from commits
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,8 +149,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          package_name="bashbackup-${TAG}"
-          assets=("dist/${package_name}.tar.gz" "dist/${package_name}.tar.gz.sha256")
+          package_name="bashbackup-${TAG#v}"
+          assets=(dist/"${package_name}"-linux-*.tar.gz dist/"${package_name}"-linux-*.tar.gz.sha256)
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" "${assets[@]}" --clobber
             gh release edit "$TAG" --title "${TAG}" --notes-file dist/release-notes.md

@@ -1,365 +1,674 @@
 #!/bin/bash
-source "$(dirname $(readlink -f $0))/.env"
+# Tracing and automatic export must stop before any configuration is read.
+set +x
+set +v
+set +a
+set -o pipefail
+unset BASH_ENV ENV
 
-VERR="3.0.2"
-CLRX='\033[0m' #color reset
-CLRE='\033[0;31m' #color red
-CLRS='\033[0;32m' #color green
-CLRC='\033[0;33m' #color yellow
-CLRQ='\033[0;34m' #color blue
-CLRI='\033[0;36m' #color cyan
-CLRD='\033[0;90m'
-SYME='[x]'
-SYMC='[!]'
-SYMQ='[?]'
-SYMI='[i]'
-NOW=$(date +"%Y%m%d-%H%M%S")
-re='^[0-9]+$'
-default_excludes=("*/.well-known/*" "*/Thumbs.db" "*/.DS_Store" "*/_gsdata_/*")
-keep=7
-backup=()
-exclude=()
+VERR="4.0.0"
+# Keep dependency selection local to this process and its children. The calling
+# shell and system installations are unchanged. Resolve relative to bb itself.
+BB_SCRIPT=${BASH_SOURCE[0]}
+[[ $BB_SCRIPT == */* ]] || BB_SCRIPT=$(command -v -- "$BB_SCRIPT")
+BB_ROOT=$(cd -- "${BB_SCRIPT%/*}" && pwd -P)
+BB_TOOLS=$BB_ROOT/bin
+export PATH="$BB_TOOLS:$PATH"
+BB_WORKSPACE=
+BB_JOB_FILE=
+BB_QUIET=false
+BB_PREPARED_FILE=
+BB_PENDING_FILE=
+BB_WORKER_PID=
 
-for cmd in zip curl; do
-    if ! command -v $cmd &>/dev/null; then
-        echo -e "$CLRE $SYME $cmd could not be found. Please install it before running the script.$CLRX"
-        exit 1
+bb_error() {
+    # Never include a supplied value, command, config line or parser stderr.
+    printf 'BashBackup: %s\n' "$1" >&2
+    return 2
+}
+
+bb_check_dependencies() {
+    local dependency message
+    local -a missing=()
+    for dependency in yq jq timeout curl; do
+        case $dependency in
+            yq|jq) [[ -x $BB_TOOLS/$dependency ]] || missing+=("bin/$dependency") ;;
+            *) command -v "$dependency" >/dev/null 2>&1 || missing+=("$dependency") ;;
+        esac
+    done
+    if [[ ! -x $BB_TOOLS/7zz && ! -x $BB_TOOLS/7z ]]; then
+        missing+=('bin/7zz or bin/7z')
     fi
-done
-
-check_rclone() {
-    if [[ -z $rclone_path ]]; then rclone_path="/usr/bin/rclone"; fi
-    if [[ ! -x $rclone_path ]]; then
-        echo -e "$CLRE $SYME rclone could not be found at $rclone_path. Please install it or use --rclone-path.$CLRX"
-        exit 1
+    if ((${#missing[@]})); then
+        # Only fixed tool names appear here; configuration has not been read.
+        printf -v message '%s, ' "${missing[@]}"
+        bb_error "Missing required tools: ${message%, }."
+        return 2
     fi
 }
 
-apptitle() {
-    echo -e "
- ####################################################################
- ###### LeoMoon BashBackup v$VERR ###################################
- ###### Author: Amin Babaeipanah ####################################
- ###### More info: https://lms.to/lmbb ##############################
- ####################################################################
-"
-}
-
-usage() {
-    echo -e "$CLRI $SYMI Usage:$CLRX
-    $0 [-n <backup-name>] [-b <path-1>] [-b <path-2>]
-    [-e <exclude-1>] [-d <dropbox-key>] [-p <password>]
-    [--ftp-host <ftp://domain.com>] [--ftp-user <ftp-user>]
-    [--ftp-pass <ftp-pass>] [-c <1-9>] [-q]
-
-$CLRI $SYMI Parameters:$CLRX
-    -n|--name           File name of the zipped backup.
-                        Timestamp will be appended to the name.
-    -b|--backup         Path to backup.
-    --database-type     Define database type to backup. Default = mysql
-    --database-host     Define database host to backup. Default = localhost
-    --database-name     Define database name to backup.
-    --database-user     Define database user to backup.
-    --database-pass     Define database password to backup.
-    -e|--exclude        Backup exclude. Supports wildcards.
-    -t|--to-path        Backup destination path. Default = /var/backup
-    -k|--to-keep        Number of backups to keep. Default = 7
-    -d|--dropbox-key    Dropbox access token.
-    --ftp-host          FTP IP/URL.
-    --ftp-user          FTP user.
-    --ftp-pass          FTP password.
-    --rclone-remote     Rclone remote and path. e.g. rclone_drive:/backups
-    --rclone-path       Rclone binary path. Default = /usr/bin/rclone
-    --rclone-config     Rclone config file path. Default = ~/.config/rclone/rclone.conf
-    -p|--zip-password   Password to encrypt backup archive.
-    -c|--compression    Compression level 0-9. Default is 5.
-    -q|--quiet          Quiet operation.
-
-$CLRI $SYMI Examples:$CLRX
-    Backup \"\$HOME/folder\", exluding bin files to Dropbox with zip password:
-    $0 -n \"backup-name\" -b \"\$HOME/folder\" -e \"*.bin\" -d \"dropbox-key\" -p password
-
-    Backup mysql database to Dropbox with zip password:
-    $0 -n \"backup-name\" --database-name \"database-name\" --database-user \"database_user\" --database-pass \"database-pass\" -d \"dropbox-key\" -p password
-
-    Backup files to rclone remote:
-    $0 -n \"backup-name\" -b \"\$HOME/folder\" --rclone-remote \"rclone_drive:/backups\" --rclone-config \"~/.config/rclone/rclone.conf\"
-
-"
-    exit 1;
-}
-
-POSITIONAL=()
-while [[ $# -gt 0 ]]; do
-    key="$1"
-    case $key in
-        -n|--name)
-            name="$2"
-            shift
-            shift
-        ;;
-        -b|--backup)
-            backup+=("$2")
-            shift
-            shift
-        ;;
-        --database-type)
-            database_type="$2"
-            shift
-            shift
-        ;;
-        --database-host)
-            database_host="$2"
-            shift
-            shift
-        ;;
-        --database-name)
-            database_name="$2"
-            shift
-            shift
-        ;;
-        --database-user)
-            database_user="$2"
-            shift
-            shift
-        ;;
-        --database-pass)
-            database_pass="$2"
-            shift
-            shift
-        ;;
-        -e|--exclude)
-            exclude+=("$2")
-            shift
-            shift
-        ;;
-        -t|--to-path)
-            backup_folder="$2"
-            shift
-            shift
-        ;;
-        -k|--to-keep)
-            keep="$2"
-            shift
-            shift
-        ;;
-        -d|--dropbox-key)
-            dropbox="$2"
-            shift
-            shift
-        ;;
-        --ftp-host)
-            ftp_host="$2"
-            shift
-            shift
-        ;;
-        --ftp-user)
-            ftp_user="$2"
-            shift
-            shift
-        ;;
-        --ftp-pass)
-            ftp_pass="$2"
-            shift
-            shift
-        ;;
-        --rclone-remote)
-            rclone_remote="$2"
-            shift
-            shift
-        ;;
-        --rclone-path)
-            rclone_path="$2"
-            shift
-            shift
-        ;;
-        --rclone-config)
-            rclone_config="$2"
-            shift
-            shift
-        ;;
-        -p|--zip-password)
-            p="$2"
-            shift
-            shift
-        ;;
-        -c|--compression)
-            c=$2
-            shift
-            shift
-        ;;
-        -q|--quiet)
-            q='-q'
-            qq='-s'
-            shift
-        ;;
-        -h|--help)
-        usage
-        shift
-        ;;
-        *)    #unknown option
-        usage
-        ;;
-    esac
-done
-set -- "${POSITIONAL[@]}" #restore positional parameters
-
-#expand ~ and $HOME in path arguments
-for _var in backup_folder rclone_config rclone_path; do
-    [[ -n ${!_var} ]] || continue
-    printf -v "$_var" '%s' "${!_var/#\~/$HOME}"
-    printf -v "$_var" '%s' "${!_var//\$HOME/$HOME}"
-done
-
-#check values
-if ! [[ $keep =~ $re ]]; then
-    apptitle
-    echo -e "$CLRE $SYME Number of backups to keep must be a positive integer: -k$CLRX"
-    usage
-fi
-
-if [[ -z $name ]]; then
-    apptitle
-    echo -e "$CLRE $SYME Backup name is not defined: -n$CLRX"
-    usage
-fi
-
-if [[ ${#backup[@]} -eq 0 ]] && ( [[ -z $database_name ]] || [[ -z $database_user ]] || [[ -z $database_pass ]] ); then
-    apptitle
-    echo -e "$CLRE $SYME Nothing to backup. Define a path or database-{name,user,pass} to backup!$CLRX"
-    usage
-fi
-
-if [[ -z $c ]]; then
-    c=5
-fi
-
-if [[ ! $c =~ $re ]]; then #check integer parameters
-    apptitle
-    echo -e "$CLRE $SYME Compression parameter must be positive integers: -e$CLRX"
-    usage
-fi
-
-if [[ -z $q ]]; then apptitle; fi
-#filename
-
-#prepare local backup folder
-if [[ -z $backup_folder ]]; then backup_folder="/var/backup"; fi
-if [[ ! -d $backup_folder ]]; then
-    mkdir "$backup_folder" > /dev/null 2>&1
-    res=$?
-    if [[ $res != 0 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Backup failed while creating backup directory! Exit code: mkdir $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Backup $name failed while creating backup directory! Exit code: mkdir $res" | mail -s "Backup $name failed ($res) on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        exit 1
-    fi
-fi
-if [[ -z $q ]]; then echo -e "$CLRI $SYMI Backup folder: $backup_folder$CLRX"; fi
-
-backup_files() {
-    backup_file=$1
-    if [[ -z $q ]]; then echo -e "$CLRI $SYMI Backing up files to $backup_file$CLRX"; fi
-    if [[ -z $p ]]; then
-        zip -r $q -$c "$backup_folder/$backup_file" "${backup[@]}" -x "${default_excludes[@]}" "${exclude[@]}"
-        res=$?
-    else
-        zip -r $q -$c "$backup_folder/$backup_file" "${backup[@]}" -x "${default_excludes[@]}" "${exclude[@]}" --password "$p"
-        res=$?
-    fi
-    if [[ $res != 0 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Backup failed while zipping! Exit code: zip $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Backup $name failed while zipping! Exit code: zip $res" | mail -s "Backup $name failed ($res) on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        exit 1
-    fi
-}
-
-backup_database() {
-    backup_file=$1
-    if [[ -z $q ]]; then echo -e "$CLRI $SYMI Backing up $database_name database to $backup_file$CLRX"; fi
-    if [[ -z $database_type ]]; then database_type="mysql"; fi
-    if [[ -z $database_host ]]; then database_host="localhost"; fi
-    if [[ $database_type == 'mysql' ]]; then
-        if [[ -z $p ]]; then
-            mysqldump -h $database_host -u $database_user -p$database_pass $database_name | zip -$c $q > "$backup_folder/$backup_file"
-            res=${PIPESTATUS[0]}
-        else
-            mysqldump -h $database_host -u $database_user -p$database_pass $database_name | zip -$c $q -P "$p" > "$backup_folder/$backup_file"
-            res=${PIPESTATUS[0]}
+bb_cleanup() {
+    local marker child
+    if [[ -n $BB_WORKER_PID ]]; then kill -KILL "$BB_WORKER_PID" 2>/dev/null; wait "$BB_WORKER_PID" 2>/dev/null; BB_WORKER_PID=; fi
+    for marker in "${BB_WORKSPACE:-/nonexistent-bashbackup-workspace}"/child.*; do
+        [[ -f $marker ]] || continue
+        read -r child < "$marker"
+        if [[ $child =~ ^[0-9]+$ ]]; then
+            kill -KILL -- "-$child" 2>/dev/null
+            kill -KILL -- "$child" 2>/dev/null
         fi
+    done
+    if [[ -n $BB_WORKSPACE && -f $BB_WORKSPACE/pending-destination ]]; then
+        IFS= read -r BB_PENDING_FILE < "$BB_WORKSPACE/pending-destination"
     fi
-    if [[ $res != 0 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Database backup failed while zipping! Exit code: mysqldump $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Database backup $database_name failed while zipping! Exit code: mysqldump $res" | mail -s "Backup $name failed ($res) on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        rm -f "$backup_folder/$backup_file"
-        exit 1
-    fi
-}
-
-upload_dropbox() {
-    backup_file=$1
-    if [[ -z $q ]]; then echo -e "$CLRI $SYMI Uploading $backup_file to Dropbox...$CLRX"; fi
-    res=$(curl -X POST https://content.dropboxapi.com/2/files/upload \
-    --header "Authorization: Bearer $dropbox" \
-    --header "Dropbox-API-Arg: {\"path\": \"/$backup_file\"}" \
-    --header "Content-Type: application/octet-stream" \
-    --data-binary @"$backup_folder/$backup_file" -s --output /dev/null --write-out %{http_code})
-    if [[ $res != 200 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Backup failed while uploading to Dropbox! Exit code: curl $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Backup $name failed while uploading to Dropbox! Exit code: curl $res" | mail -s "Backup $name failed on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        exit 1
+    if [[ -n $BB_PENDING_FILE ]]; then rm -f -- "$BB_PENDING_FILE"; BB_PENDING_FILE=; fi
+    if [[ -n $BB_WORKSPACE ]]; then
+        find -P "$BB_WORKSPACE" -type d -exec chmod u+rwx -- {} + 2>/dev/null
+        rm -rf -- "$BB_WORKSPACE"
+        BB_WORKSPACE=
+        BB_JOB_FILE=
     fi
 }
 
-upload_ftp() {
-    backup_file=$1
-    if [[ -z $q ]]; then echo -e "$CLRI $SYMI Uploading $backup_file to FTP...$CLRX"; fi
-    res=$(curl -T "$backup_folder/$backup_file" "$ftp_host" --user "$ftp_user":"$ftp_pass" -s --output /dev/null --write-out %{http_code})
-    if [[ $res != 200 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Backup failed while uploading to FTP! Exit code: curl $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Backup $name failed while uploading to FTP! Exit code: curl $res" | mail -s "Backup $name failed on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        exit 1
+bb_bounded() {
+    local marker child status
+    marker=$(mktemp -- "$BB_WORKSPACE/child.XXXXXXXXXX") || return 1
+    # GNU timeout creates a separate process group. Register it so the supervisor
+    # can terminate the complete command tree even when the caller is in a pipe.
+    timeout "$@" <&0 &
+    child=$!
+    printf '%s\n' "$child" > "$marker"
+    wait "$child"
+    status=$?
+    rm -f -- "$marker"
+    return "$status"
+}
+
+bb_usage() {
+    cat <<'HELP'
+Usage: /bashbackup/bb --config /bashbackup/jobs/website.yaml [-q]
+       bb --help
+       bb --version
+
+  --config FILE   Complete protected YAML job; no implicit .env loading.
+  -q, --quiet     Suppress routine output, keeping failures and alerts.
+  -h, --help      Show this help without loading credentials.
+  -V, --version   Show the installed version.
+
+Each YAML job selects backup.paths and/or database/prepare, archive settings,
+optional upload destinations and notifications. An encrypted archive requires
+archive.password; plaintext requires explicit archive.encryption: none.
+
+The config must be owned by this account, mode 0600/0400, in an owned
+0700/0500 directory. Startup requires Mike Farah yq v4.55.1, jq, timeout,
+curl and 7-Zip (7zz or 7z). Database/rclone/email tools are job-specific.
+
+Cron example (runs as the owner of the protected configuration):
+  0 2 * * * /bashbackup/bb --config /bashbackup/jobs/website.yaml -q
+
+Exit: 0 success, 1 job failure, 2 invalid configuration or arguments.
+No .env is sourced; legacy job and secret flags are rejected. See README.md,
+examples/ and schema/job.schema.json for complete jobs and safe recovery.
+HELP
+}
+
+bb_jq_contract() {
+    cat <<'JQ'
+def keys_are($allowed; $required):
+  type == "object" and
+  ((keys_unsorted - $allowed) | length == 0) and
+  (($required - keys_unsorted) | length == 0);
+def line:
+  type == "string" and length > 0 and
+  (contains("\u0000") | not) and (contains("\r") | not) and (contains("\n") | not);
+def absolute_path: line and startswith("/");
+def integer_between($minimum; $maximum):
+  type == "number" and floor == . and . >= $minimum and . <= $maximum;
+def unique_array:
+  type == "array" and (length == (unique | length));
+def optional($key; predicate): (has($key) | not) or (.[$key] | predicate);
+def email: type == "string" and test("^[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+$");
+def backup_ok:
+  keys_are(["paths", "exclude"]; ["paths"]) and
+  (.paths | unique_array and length > 0 and all(.[]; absolute_path)) and
+  optional("exclude"; unique_array and all(.[]; line));
+def archive_ok:
+  keys_are(["directory", "keep", "compression", "encryption", "password"]; []) and
+  optional("directory"; absolute_path) and
+  optional("keep"; type == "number" and floor == . and . >= 1) and
+  optional("compression"; integer_between(0; 9)) and
+  optional("encryption"; . == "aes256" or . == "none") and
+  (if .encryption == "none" then (has("password") | not)
+   else has("password") and (.password | type == "string" and
+     length >= 1 and length <= 99 and test("^[ -~]+$")) end);
+def database_ok:
+  keys_are(["type", "host", "port", "name", "user", "password"]; ["name", "user", "password"]) and
+  optional("type"; . == "mysql") and optional("host"; line) and
+  optional("port"; integer_between(1; 65535)) and
+  (.name | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_.-]*$")) and
+  (.user | line) and (.password | line);
+def upload_ok:
+  if .type == "rclone" then
+    keys_are(["type", "remote", "config", "path"]; ["type", "remote", "config"]) and
+    (.remote | type == "string" and test("^[A-Za-z0-9_.-]+:[^\u0000\r\n]*$")) and
+    (.config | absolute_path) and optional("path"; absolute_path)
+  elif .type == "dropbox" then
+    keys_are(["type", "token", "directory"]; ["type", "token"]) and
+    (.token | line) and optional("directory"; absolute_path)
+  elif .type == "ftp" then
+    keys_are(["type", "url", "username", "password"]; ["type", "url", "username", "password"]) and
+    (.url | type == "string" and test("^(ftp|ftps)://[^/@\\s?#]+(/[^\u0000\r\n?#]*)?$")) and
+    (.username | line) and (.password | line)
+  else false end;
+def uploads_ok:
+  if type == "array" then length > 0 and all(.[]; type == "object" and upload_ok)
+  else type == "object" and upload_ok end;
+def notifications_ok:
+  keys_are(["email"]; ["email"]) and
+  (.email | keys_are(["from", "to"]; ["from", "to"]) and
+    (.from | email) and (.to | unique_array and length > 0 and all(.[]; email)));
+def prepare_ok:
+  keys_are(["command", "source_from_stdout", "cleanup_on_success", "timeout_seconds"];
+    ["command", "source_from_stdout"]) and
+  (.command | type == "array" and length > 0 and all(.[]; line) and (.[0] | absolute_path)) and
+  .source_from_stdout == true and optional("cleanup_on_success"; type == "boolean") and
+  optional("timeout_seconds"; integer_between(1; 86400));
+def valid_job:
+  keys_are(["name", "backup", "archive", "database", "upload", "notifications", "prepare"];
+    ["name", "archive"]) and
+  (.name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")) and
+  (.archive | archive_ok) and optional("backup"; backup_ok) and
+  optional("database"; database_ok) and optional("upload"; uploads_ok) and
+  optional("notifications"; notifications_ok) and optional("prepare"; prepare_ok) and
+  (has("backup") or has("database") or has("prepare"));
+def upload_defaults:
+  if .type == "rclone" then {path: ($tools + "/rclone")} + .
+  elif .type == "dropbox" then {directory: "/"} + . else . end;
+if valid_job then
+  .archive |= ({directory: "/bashbackup/backups", keep: 7, compression: 5, encryption: "aes256"} + .) |
+  (if has("database") then .database |= ({type: "mysql", host: "localhost", port: 3306} + .) else . end) |
+  (if has("prepare") then .prepare |= ({cleanup_on_success: true, timeout_seconds: 1200} + .) else . end) |
+  (if has("upload") then .upload |= (if type == "array" then . else [.] end | map(upload_defaults))
+   else .upload = [] end)
+else error("invalid job") end
+JQ
+}
+
+bb_load_job() {
+    local config=$1 parent metadata owner mode size fd copied version filter nodes
+    BB_JOB_FILE=
+    if [[ -n $BB_WORKSPACE ]]; then
+        bb_error 'A job is already loaded; finish it before loading another.'
+        return 2
+    fi
+    [[ -f $config && ! -L $config && -r $config ]] || {
+        bb_error 'Configuration must be a readable regular file, not a symlink.'; return 2;
+    }
+    metadata=$(stat -c '%u %a %s' -- "$config" 2>/dev/null) || {
+        bb_error 'Cannot inspect configuration permissions.'; return 2;
+    }
+    read -r owner mode size <<< "$metadata"
+    [[ $owner == "$EUID" && ( $mode == 600 || $mode == 400 ) ]] || {
+        bb_error 'Configuration must be owned by the executing account with mode 0600 or 0400.'; return 2;
+    }
+    [[ $size =~ ^[0-9]+$ && $size -gt 0 && $size -le 1048576 ]] || {
+        bb_error 'Configuration must be nonempty and at most 1 MiB.'; return 2;
+    }
+    parent=$(dirname -- "$(readlink -f -- "$config" 2>/dev/null)")
+    metadata=$(stat -c '%u %a' -- "$parent" 2>/dev/null) || {
+        bb_error 'Cannot inspect the configuration directory.'; return 2;
+    }
+    read -r owner mode <<< "$metadata"
+    [[ $owner == "$EUID" && ( $mode == 700 || $mode == 500 ) ]] || {
+        bb_error 'The configuration directory must be private and owned by the executing account.'; return 2;
+    }
+    for dependency in yq jq timeout; do
+        command -v "$dependency" >/dev/null 2>&1 || {
+            bb_error 'Required YAML validation dependency is unavailable.'; return 2;
+        }
+    done
+    version=$(timeout --kill-after=2s 5s yq --version 2>/dev/null) || {
+        bb_error 'Cannot verify the YAML parser.'; return 2;
+    }
+    [[ $version == 'yq (https://github.com/mikefarah/yq/) version v4.55.1' ]] || {
+        bb_error 'Use the reviewed Mike Farah yq v4.55.1 parser.'; return 2;
+    }
+    umask 077
+    BB_WORKSPACE=$(mktemp -d -- "${TMPDIR:-/tmp}/bashbackup.XXXXXXXXXX" 2>/dev/null) || {
+        bb_error 'Cannot create private job storage.'; return 2;
+    }
+    trap bb_cleanup EXIT
+    trap 'bb_cleanup; exit 129' HUP
+    trap 'bb_cleanup; exit 130' INT
+    trap 'bb_cleanup; exit 143' TERM
+    if ! { exec {fd}< "$config"; } 2>/dev/null; then
+        bb_error 'Cannot open the protected configuration.'; bb_cleanup; return 2
+    fi
+    copied=false
+    head -c 1048577 <&"$fd" > "$BB_WORKSPACE/input.yaml" 2>/dev/null && copied=true
+    exec {fd}<&-
+    if [[ $copied != true ]]; then
+        bb_error 'Cannot read the protected configuration.'; bb_cleanup; return 2
+    fi
+    size=$(stat -c '%s' -- "$BB_WORKSPACE/input.yaml" 2>/dev/null)
+    if [[ ! $size =~ ^[0-9]+$ || $size -eq 0 || $size -gt 1048576 ]]; then
+        bb_error 'Configuration size changed or exceeds the supported limit.'; bb_cleanup; return 2
+    fi
+    if ! bb_bounded --kill-after=2s 5s yq eval-all -o=json '[.] | length' \
+        "$BB_WORKSPACE/input.yaml" > "$BB_WORKSPACE/count" 2>/dev/null; then
+        bb_error 'Invalid YAML configuration.'; bb_cleanup; return 2
+    fi
+    [[ $(< "$BB_WORKSPACE/count") == 1 ]] || {
+        bb_error 'Configuration must contain exactly one YAML document.'; bb_cleanup; return 2;
+    }
+    nodes='([.. | select(tag == "!!map") | ((keys | length) == (keys | unique | length))] | all) and
+      ([... | select(kind == "alias" or anchor != "" or
+       (tag != "!!map" and tag != "!!seq" and tag != "!!str" and tag != "!!int" and
+        tag != "!!bool" and tag != "!!null"))] | length == 0)'
+    if ! bb_bounded --kill-after=2s 5s yq -o=json "$nodes" "$BB_WORKSPACE/input.yaml" \
+        > "$BB_WORKSPACE/nodes" 2>/dev/null; then
+        bb_error 'Invalid YAML structure.'; bb_cleanup; return 2
+    fi
+    [[ $(< "$BB_WORKSPACE/nodes") == true ]] || {
+        bb_error 'Duplicate keys, aliases, anchors or unsupported YAML types are not allowed.'
+        bb_cleanup; return 2
+    }
+    if ! bb_bounded --kill-after=2s 5s yq -o=json '.' "$BB_WORKSPACE/input.yaml" \
+        > "$BB_WORKSPACE/raw.json" 2>/dev/null; then
+        bb_error 'Cannot parse the YAML job.'; bb_cleanup; return 2
+    fi
+    filter=$(bb_jq_contract)
+    if ! bb_bounded --kill-after=2s 5s jq --arg tools "$BB_TOOLS" -ce "$filter" "$BB_WORKSPACE/raw.json" \
+        > "$BB_WORKSPACE/job.json" 2>/dev/null; then
+        bb_error 'Job settings are invalid; check the documented keys, types and required fields.'
+        bb_cleanup; return 2
+    fi
+    rm -f -- "$BB_WORKSPACE/input.yaml" "$BB_WORKSPACE/raw.json" \
+        "$BB_WORKSPACE/count" "$BB_WORKSPACE/nodes"
+    BB_JOB_FILE=$BB_WORKSPACE/job.json
+}
+
+bb_stage_parent() {
+    local relative=$1 component current=$BB_WORKSPACE/stage
+    local -a components=()
+    IFS=/ read -r -a components <<< "$relative"
+    for component in "${components[@]}"; do
+        [[ -n $component && $component != . && $component != .. ]] || return 1
+        current+=/$component
+        [[ ! -L $current && ( ! -e $current || -d $current ) ]] || return 1
+        mkdir -p -- "$current" 2>/dev/null || return 1
+    done
+}
+
+bb_stage_sources() {
+    local source relative parent pattern ancestor excluded directory
+    local -a sources=() patterns=('*/.well-known/*' '*/Thumbs.db' '*/.DS_Store' '*/_gsdata_/*') extra=()
+    mkdir -p -- "$BB_WORKSPACE/stage" || return 1
+    jq -j '(.backup.paths // [])[] | . + "\u0000"' "$BB_JOB_FILE" > "$BB_WORKSPACE/sources" 2>/dev/null || return 1
+    jq -j '(.backup.exclude // [])[] | . + "\u0000"' "$BB_JOB_FILE" > "$BB_WORKSPACE/excludes" 2>/dev/null || return 1
+    mapfile -d '' -t sources < "$BB_WORKSPACE/sources"
+    if [[ -n $BB_PREPARED_FILE ]]; then sources+=("$BB_PREPARED_FILE"); fi
+    mapfile -d '' -t extra < "$BB_WORKSPACE/excludes"
+    patterns+=("${extra[@]}")
+    directory=$(jq -r '.archive.directory' "$BB_JOB_FILE") || return 1
+    directory=$(realpath -ms -- "$directory") || return 1
+    : > "$BB_WORKSPACE/directories"
+    : > "$BB_WORKSPACE/found"
+    for source in "${sources[@]}"; do
+        source=$(realpath -ms -- "$source") || return 1
+        # Avoid including this job's private files or its own backup output.
+        [[ $source != / && $BB_WORKSPACE != "$source" && $BB_WORKSPACE != "$source/"* &&
+           $directory != "$source" && $directory != "$source/"* ]] || return 1
+        [[ -e $source || -L $source ]] || return 1
+        find -P "$source" -print0 >> "$BB_WORKSPACE/found" 2>/dev/null || return 1
+    done
+    sort -zu "$BB_WORKSPACE/found" > "$BB_WORKSPACE/selected" || return 1
+    while IFS= read -r -d '' source; do
+        [[ $source != *$'\n'* && $source != *$'\r'* ]] || return 1
+        relative=${source#/}
+        excluded=false
+        ancestor=$relative
+        while [[ -n $ancestor ]]; do
+            for pattern in "${patterns[@]}"; do
+                if [[ $ancestor == $pattern ]]; then excluded=true; break; fi
+            done
+            [[ $excluded == false && $ancestor == */* ]] || break
+            ancestor=${ancestor%/*}
+        done
+        [[ $source != "$BB_PREPARED_FILE" || $excluded == false ]] || return 1
+        [[ $excluded == false ]] || continue
+        if [[ -d $source && ! -L $source ]]; then
+            bb_stage_parent "$relative" || return 1
+            printf '%s\0' "$source" >> "$BB_WORKSPACE/directories"
+        elif [[ -f $source || -L $source ]]; then
+            if [[ $relative == */* ]]; then
+                parent=${relative%/*}
+                bb_stage_parent "$parent" || return 1
+            fi
+            [[ ! -e $BB_WORKSPACE/stage/$relative && ! -L $BB_WORKSPACE/stage/$relative ]] || return 1
+            cp -a --no-dereference -- "$source" "$BB_WORKSPACE/stage/$relative" 2>/dev/null || return 1
+        else
+            # Do not silently omit sockets, FIFOs or devices; exclude explicitly.
+            return 1
+        fi
+    done < "$BB_WORKSPACE/selected"
+}
+
+bb_dump_database() {
+    local dumper database credential=$BB_WORKSPACE/database.cnf sql
+    jq -e 'has("database")' "$BB_JOB_FILE" >/dev/null || return 0
+    dumper=$(command -v mariadb-dump || command -v mysqldump) || return 1
+    database=$(jq -r '.database.name' "$BB_JOB_FILE") || return 1
+    sql=$BB_WORKSPACE/stage/database/$database.sql
+    bb_stage_parent database || return 1
+    [[ ! -e $sql && ! -L $sql ]] || return 1
+    # Quote and escape MySQL option-file strings, never shell source or argv.
+    if ! jq -r '
+      def quoted: gsub("\\\\"; "\\\\") | gsub("\""; "\\\"") | gsub("\t"; "\\t") | "\"" + . + "\"";
+      "[client]\nhost=" + (.database.host | quoted) +
+      "\nport=" + (.database.port | tostring) +
+      "\nuser=" + (.database.user | quoted) +
+      "\npassword=" + (.database.password | quoted)
+      ' "$BB_JOB_FILE" > "$credential" 2>/dev/null; then
+        rm -f -- "$credential"
+        return 1
+    fi
+    # Read only this private option file, with the required first-argument placement.
+    # Oracle MySQL also needs login-path loading disabled; MariaDB has no such flag.
+    local client_version
+    local -a client_flags=("--defaults-file=$credential")
+    client_version=$(bb_bounded --kill-after=2s 5s env -u MYSQL_PWD -u MYSQL_GROUP_SUFFIX -u MYSQL_TEST_LOGIN_FILE "$dumper" --no-defaults --version 2>/dev/null) || {
+            rm -f -- "$credential"; return 1;
+        }
+    if [[ $client_version == *MariaDB* ]]; then
+        :
+    elif [[ $client_version == *mysqldump* ]]; then
+        client_flags+=(--no-login-paths)
+    else
+        rm -f -- "$credential"
+        return 1
+    fi
+    if ! bb_bounded --kill-after=5s 3600s env -u MYSQL_PWD -u MYSQL_GROUP_SUFFIX -u MYSQL_TEST_LOGIN_FILE "$dumper" "${client_flags[@]}" \
+        --single-transaction --quick --routines --events --triggers --hex-blob \
+        --databases "$database" > "$sql" 2>/dev/null; then
+        rm -f -- "$credential" "$sql"
+        return 1
+    fi
+    rm -f -- "$credential"
+    [[ -s $sql ]] || { rm -f -- "$sql"; return 1; }
+}
+
+bb_zip_run() {
+    local action=$1 encryption
+    shift
+    encryption=$(jq -r '.archive.encryption' "$BB_JOB_FILE") || return 1
+    if [[ $encryption == aes256 ]]; then
+        jq -jr '.archive.password + "\n"' "$BB_JOB_FILE" 2>/dev/null |
+            bb_bounded --kill-after=5s 3600s "$BB_7ZIP" "$action" "$@" >/dev/null 2>&1
+    else
+        bb_bounded --kill-after=5s 3600s "$BB_7ZIP" "$action" "$@" </dev/null >/dev/null 2>&1
     fi
 }
 
-upload_rclone() {
-    backup_file=$1
-    if [[ -z $q ]]; then echo -e "$CLRI $SYMI Uploading $backup_file to rclone remote $rclone_remote...$CLRX"; fi
-    rclone_cmd=("$rclone_path" copy "$backup_folder/$backup_file" "$rclone_remote")
-    [[ -n $rclone_config ]] && rclone_cmd+=(--config "$rclone_config")
-    [[ -n $q ]] && rclone_cmd+=(--quiet)
-    "${rclone_cmd[@]}"
-    res=$?
-    if [[ $res != 0 ]]; then
-        if [[ -z $q ]]; then echo -e "$CLRE $SYME Backup failed while uploading to rclone remote! Exit code: rclone $res$CLRX"; fi
-        if [[ ! -z $bb_email_alert_from ]] || [[ ! -z $bb_email_alert_to ]]; then echo "Backup $name failed while uploading to rclone remote! Exit code: rclone $res" | mail -s "Backup $name failed ($res) on ${HOSTNAME^^}" -r $bb_email_alert_from $bb_email_alert_to; fi
-        exit 1
+bb_build_archive() {
+    local source relative encryption compression name
+    local -a switches=(-tzip -snl -sse -mmt=1)
+    BB_ARCHIVE_FILE=
+    BB_ARCHIVE_VALIDATED=false
+    BB_PUBLISHED_FILE=
+    if [[ -x $BB_TOOLS/7zz ]]; then BB_7ZIP=$BB_TOOLS/7zz
+    elif [[ -x $BB_TOOLS/7z ]]; then BB_7ZIP=$BB_TOOLS/7z
+    else
+        bb_error '7-Zip is required for archive creation.'; return 1;
     fi
+    if jq -e 'has("prepare")' "$BB_JOB_FILE" >/dev/null && [[ -z $BB_PREPARED_FILE ]]; then
+        bb_error 'Preparation is required; refusing an empty snapshot backup.'
+        return 1
+    fi
+    bb_stage_sources || { bb_error 'Cannot stage the selected backup sources.'; return 1; }
+    bb_dump_database || { bb_error 'Database dump failed; no backup was published.'; return 1; }
+    # Restore directory mode/timestamps after children and SQL have been staged.
+    sort -zr "$BB_WORKSPACE/directories" > "$BB_WORKSPACE/directories-reverse" || return 1
+    while IFS= read -r -d '' source; do
+        relative=${source#/}
+        chmod --reference="$source" -- "$BB_WORKSPACE/stage/$relative" 2>/dev/null &&
+            touch -r "$source" -- "$BB_WORKSPACE/stage/$relative" 2>/dev/null || {
+                bb_error 'Source directory changed while staging.'; return 1;
+            }
+    done < "$BB_WORKSPACE/directories-reverse"
+    name=$(jq -r '.name' "$BB_JOB_FILE") || return 1
+    encryption=$(jq -r '.archive.encryption' "$BB_JOB_FILE") || return 1
+    compression=$(jq -r '.archive.compression' "$BB_JOB_FILE") || return 1
+    BB_ARCHIVE_NAME=${name}_$(date -u +%Y%m%d-%H%M%S-%N).zip
+    BB_ARCHIVE_FILE=$BB_WORKSPACE/$BB_ARCHIVE_NAME
+    switches+=("-mx=$compression")
+    if [[ $encryption == aes256 ]]; then switches+=(-mem=AES256 -p); fi
+    if ! (cd -- "$BB_WORKSPACE/stage" && bb_zip_run a "${switches[@]}" "$BB_ARCHIVE_FILE" .); then
+        rm -f -- "$BB_ARCHIVE_FILE"
+        BB_ARCHIVE_FILE=
+        bb_error 'Archive creation failed; no backup was published.'
+        return 1
+    fi
+    if [[ ! -s $BB_ARCHIVE_FILE ]] || ! bb_zip_run t "$BB_ARCHIVE_FILE"; then
+        rm -f -- "$BB_ARCHIVE_FILE"
+        BB_ARCHIVE_FILE=
+        bb_error 'Archive validation failed; no backup was published.'
+        return 1
+    fi
+    BB_ARCHIVE_VALIDATED=true
 }
 
-# check rclone availability if needed
-[[ -n $rclone_remote ]] && check_rclone
+bb_publish_archive() {
+    local directory pending destination
+    [[ $BB_ARCHIVE_VALIDATED == true && -s $BB_ARCHIVE_FILE ]] || {
+        bb_error 'A validated archive is required before publication.'; return 1;
+    }
+    directory=$(jq -r '.archive.directory' "$BB_JOB_FILE") || return 1
+    mkdir -p -- "$directory" 2>/dev/null || { bb_error 'Cannot create the archive directory.'; return 1; }
+    destination=$directory/$BB_ARCHIVE_NAME
+    [[ ! -e $destination && ! -L $destination ]] || {
+        bb_error 'Refusing to replace an existing archive.'; return 1;
+    }
+    pending=$(mktemp -- "$directory/.bashbackup.XXXXXXXXXX") || return 1
+    BB_PENDING_FILE=$pending
+    printf '%s\n' "$pending" > "$BB_WORKSPACE/pending-destination" || return 1
+    if ! cp -- "$BB_ARCHIVE_FILE" "$pending" 2>/dev/null ||
+       ! bb_zip_run t "$pending" ||
+       ! mv -nT -- "$pending" "$destination" 2>/dev/null || [[ -e $pending ]]; then
+        rm -f -- "$pending"
+        bb_error 'Archive publication failed; previous backups were retained.'
+        return 1
+    fi
+    BB_PENDING_FILE=
+    rm -f -- "$BB_WORKSPACE/pending-destination"
+    BB_PUBLISHED_FILE=$destination
+}
 
-# backup files
-if [[ ${#backup[@]} -gt 0 ]]; then
-    backup_files "${name}_${NOW}.zip"
-    [[ -n $dropbox ]] && upload_dropbox "${name}_${NOW}.zip"
-    [[ -n $ftp_host && -n $ftp_user && -n $ftp_pass ]] && upload_ftp "${name}_${NOW}.zip"
-    [[ -n $rclone_remote ]] && upload_rclone "${name}_${NOW}.zip"
-    cd "$backup_folder" && ls -1r "${name}"*.zip | awk "NR>$keep" | xargs -r rm -f
+bb_rotate_archives() {
+    local directory name keep file base suffix index=0
+    local -a files=()
+    [[ $BB_ARCHIVE_VALIDATED == true && -f $BB_PUBLISHED_FILE ]] || {
+        bb_error 'Retention requires a successfully published archive.'; return 1;
+    }
+    directory=$(jq -r '.archive.directory' "$BB_JOB_FILE") || return 1
+    name=$(jq -r '.name' "$BB_JOB_FILE") || return 1
+    keep=$(jq -r '.archive.keep' "$BB_JOB_FILE") || return 1
+    for file in "$directory/$name"_*.zip; do
+        [[ -f $file && ! -L $file ]] || continue
+        base=${file##*/}
+        suffix=${base#"$name"_}
+        [[ $suffix =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?\.zip$ ]] || continue
+        printf '%s\0' "$file"
+    done | sort -zr > "$BB_WORKSPACE/retention" || return 1
+    mapfile -d '' -t files < "$BB_WORKSPACE/retention"
+    for file in "${files[@]}"; do
+        if ((index >= keep)); then rm -f -- "$file" || return 1; fi
+        ((index += 1))
+    done
+}
+
+bb_prepare_source() {
+    BB_PREPARED_FILE=
+    BB_PREPARED_ID=
+    jq -e 'has("prepare")' "$BB_JOB_FILE" >/dev/null || return 0
+    local seconds source metadata
+    local -a command=()
+    jq -j '.prepare.command[] | . + "\u0000"' "$BB_JOB_FILE" > "$BB_WORKSPACE/prepare-command" || return 1
+    mapfile -d '' -t command < "$BB_WORKSPACE/prepare-command"
+    seconds=$(jq -r '.prepare.timeout_seconds' "$BB_JOB_FILE") || return 1
+    # Execute the reviewed helper directly; never evaluate a shell command string.
+    bb_bounded --kill-after=5s "${seconds}s" "${command[@]}" 2>/dev/null |
+        head -c 8193 > "$BB_WORKSPACE/prepared-source" || return 1
+    [[ $(stat -c %s -- "$BB_WORKSPACE/prepared-source") -le 8192 ]] || return 1
+    IFS= read -r source < "$BB_WORKSPACE/prepared-source" || return 1
+    [[ $(wc -l < "$BB_WORKSPACE/prepared-source") == 1 && $source == /* &&
+       $source != *$'\r'* && -f $source && ! -L $source && -s $source ]] || return 1
+    printf '%s\n' "$source" | cmp -s - "$BB_WORKSPACE/prepared-source" || return 1
+    # Require a private snapshot owned by the running backup user.
+    metadata=$(stat -c '%u %a' -- "$source") || return 1
+    [[ $metadata == "$EUID 600" || $metadata == "$EUID 400" ]] || return 1
+    BB_PREPARED_FILE=$source
+    BB_PREPARED_ID=$(stat -c '%d:%i' -- "$source") || return 1
+}
+
+bb_uploads() {
+    local index count type config status response binary remote credential metadata size
+    count=$(jq '.upload | length' "$BB_JOB_FILE") || return 1
+    size=$(stat -c %s -- "$BB_PUBLISHED_FILE") || return 1
+    for ((index=0; index<count; index++)); do
+        # Keep each destination's secrets in the private workspace, never jq arguments.
+        jq ".upload[$index]" "$BB_JOB_FILE" > "$BB_WORKSPACE/upload.json" || return 1
+        type=$(jq -r '.type' "$BB_WORKSPACE/upload.json") || return 1
+        if [[ $type == rclone ]]; then
+            binary=$(jq -r '.path' "$BB_WORKSPACE/upload.json") || return 1
+            credential=$(jq -r '.config' "$BB_WORKSPACE/upload.json") || return 1
+            [[ -f $credential && ! -L $credential && -r $credential ]] || return 1
+            metadata=$(stat -c '%u %a' -- "$credential") || return 1
+            [[ $metadata == "$EUID 600" || $metadata == "$EUID 400" ]] || return 1
+            remote=$(jq -r '.remote' "$BB_WORKSPACE/upload.json") || return 1
+            # Ignore inherited rclone overrides so the selected config remains authoritative.
+            (
+                while IFS= read -r variable; do unset "$variable"; done < <(compgen -e | LC_ALL=C sort | sed -n '/^RCLONE_/p')
+                bb_bounded --kill-after=5s 3600s "$binary" copyto --config "$credential" \
+                    --retries 1 --low-level-retries 1 --contimeout 30s --timeout 5m \
+                    -- "$BB_PUBLISHED_FILE" "${remote%/}/$BB_ARCHIVE_NAME"
+            ) >/dev/null 2>&1 || return 1
+        else
+            config=$BB_WORKSPACE/curl.conf
+            response=$BB_WORKSPACE/upload-response
+            # jq @json supplies curl's documented double-quoted config escaping.
+            # -q is the FIRST curl argument, disabling inherited .curlrc options.
+            if [[ $type == dropbox ]]; then
+                ((size <= 150000000)) || return 1
+                # Add the nonsecret archive name inside the API JSON, using a private input.
+                printf '%s' "$BB_ARCHIVE_NAME" > "$BB_WORKSPACE/archive-name"
+                jq -ac --rawfile name "$BB_WORKSPACE/archive-name" '
+                    {path: ((.directory | sub("/+$"; "")) + "/" + $name), mode:"add", autorename:false, mute:true}
+                ' "$BB_WORKSPACE/upload.json" > "$BB_WORKSPACE/dropbox-api.json" || return 1
+                jq --rawfile api "$BB_WORKSPACE/dropbox-api.json" -r '
+                  "url = \"https://content.dropboxapi.com/2/files/upload\"",
+                  "request = \"POST\"",
+                  ("header = " + (("Authorization: Bearer " + .token) | @json)),
+                  "header = \"Content-Type: application/octet-stream\"",
+                  ("header = " + (("Dropbox-API-Arg: " +
+                    ($api | rtrimstr("\n"))) | @json))
+                ' "$BB_WORKSPACE/upload.json" > "$config" || return 1
+            else
+                # The job URL denotes a directory; append a fixed safe archive basename.
+                printf '%s' "$BB_ARCHIVE_NAME" > "$BB_WORKSPACE/archive-name"
+                jq --rawfile name "$BB_WORKSPACE/archive-name" -r '
+                    "url = " + (((.url | sub("/+$"; "")) + "/" + $name) | @json),
+                    "user = " + ((.username + ":" + .password) | @json), "ftp-create-dirs"
+                ' "$BB_WORKSPACE/upload.json" > "$config" || return 1
+            fi
+            status=$(bb_bounded --kill-after=5s 3610s curl -q --config "$config" \
+                --proto '=https,ftp,ftps' --globoff --silent --fail --connect-timeout 30 --max-time 3600 --max-filesize 1048576 \
+                --upload-file "$BB_PUBLISHED_FILE" --output "$response" --write-out '%{response_code}' 2>/dev/null)
+            local transport=$?
+            rm -f -- "$config" "$BB_WORKSPACE/upload.json"
+            [[ $transport == 0 && $status =~ ^2[0-9][0-9]$ ]] || return 1
+            if [[ $type == dropbox ]]; then
+                jq -e --argjson size "$size" 'type == "object" and (.id | type == "string") and .size == $size' \
+                    "$response" >/dev/null 2>&1 || return 1
+            fi
+            rm -f -- "$response"
+        fi
+    done
+    rm -f -- "$BB_WORKSPACE/upload.json"
+}
+
+bb_notify_failure() {
+    local from name
+    local -a recipients=()
+    [[ -n $BB_JOB_FILE && -f $BB_JOB_FILE ]] || return 0
+    jq -e '.notifications.email != null' "$BB_JOB_FILE" >/dev/null || return 0
+    from=$(jq -r '.notifications.email.from' "$BB_JOB_FILE") || return 1
+    name=$(jq -r '.name' "$BB_JOB_FILE") || return 1
+    jq -j '.notifications.email.to[] | . + "\u0000"' "$BB_JOB_FILE" > "$BB_WORKSPACE/recipients" || return 1
+    mapfile -d '' -t recipients < "$BB_WORKSPACE/recipients"
+    printf 'BashBackup job %s failed during %s. Check the protected job and service locally.\n' "$name" "$BB_STAGE" |
+        bb_bounded --kill-after=2s 30s mail -r "$from" -s 'BashBackup job failed' -- "${recipients[@]}" >/dev/null 2>&1
+}
+
+bb_job_failure() {
+    bb_error "Job failed during $BB_STAGE; recoverable backups were retained."
+    bb_notify_failure || bb_error 'Failure notification could not be delivered.'
+    return 1
+}
+
+bb_run_job() {
+    BB_STAGE=preparation
+    bb_prepare_source 2>/dev/null || { bb_job_failure; return 1; }
+    BB_STAGE=archive
+    bb_build_archive 2>/dev/null || { bb_job_failure; return 1; }
+    BB_STAGE=publication
+    bb_publish_archive 2>/dev/null || { bb_job_failure; return 1; }
+    BB_STAGE=upload
+    bb_uploads 2>/dev/null || { bb_job_failure; return 1; }
+    BB_STAGE=retention
+    bb_rotate_archives 2>/dev/null || { bb_job_failure; return 1; }
+    BB_STAGE=snapshot-cleanup
+    if [[ -n $BB_PREPARED_FILE ]] && jq -e '.prepare.cleanup_on_success' "$BB_JOB_FILE" >/dev/null; then
+        [[ ! -L $BB_PREPARED_FILE && $(stat -c '%d:%i' -- "$BB_PREPARED_FILE" 2>/dev/null) == "$BB_PREPARED_ID" ]] &&
+            rm -- "$BB_PREPARED_FILE" 2>/dev/null || { bb_job_failure; return 1; }
+    fi
+    if [[ $BB_QUIET != true ]]; then printf 'BashBackup: job completed successfully.\n'; fi
+}
+
+bb_main() {
+    local config= configured=false
+    BB_QUIET=false
+    while (($#)); do
+        case $1 in
+            --config)
+                [[ $configured == false && $# -ge 2 && $2 != -* ]] || {
+                    bb_error 'Supply exactly one --config file.'; return 2;
+                }
+                config=$2
+                configured=true
+                shift 2
+                ;;
+            -q|--quiet) BB_QUIET=true; shift ;;
+            -h|--help) bb_usage; return 0 ;;
+            -V|--version) printf 'BashBackup %s\n' "$VERR"; return 0 ;;
+            *) bb_error 'Unsupported argument. Use --config FILE and optional -q; see --help.'; return 2 ;;
+        esac
+    done
+    [[ $configured == true ]] || { bb_error 'A YAML job is required: use --config FILE.'; return 2; }
+    bb_check_dependencies || return 2
+    bb_load_job "$config" || return 2
+    trap 'BB_STAGE=interruption; bb_notify_failure; exit 129' HUP
+    trap 'BB_STAGE=interruption; bb_notify_failure; exit 130' INT
+    trap 'BB_STAGE=interruption; bb_notify_failure; exit 143' TERM
+    bb_run_job &
+    BB_WORKER_PID=$!
+    wait "$BB_WORKER_PID"
+    local result=$?
+    BB_WORKER_PID=
+    bb_cleanup
+    return "$result"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    bb_main "$@"
 fi
-
-# backup mysql
-if [[ -n $database_name || -n $database_user || -n $database_pass ]]; then
-    if ! command -v mysqldump &>/dev/null; then
-        echo -e "$CLRE $SYME mysqldump could not be found. Please install it before running the script.$CLRX"
-        exit 1
-    fi
-    backup_database "${name}_${NOW}.zip"
-    [[ -n $dropbox ]] && upload_dropbox "${name}_${NOW}.zip"
-    [[ -n $ftp_host && -n $ftp_user && -n $ftp_pass ]] && upload_ftp "${name}_${NOW}.zip"
-    [[ -n $rclone_remote ]] && upload_rclone "${name}_${NOW}.zip"
-    cd "$backup_folder" && ls -1r "${name}"*.zip | awk "NR>$keep" | xargs -r rm -f
-fi
-if [[ -z $q ]]; then echo -e "$CLRI $SYMI Backup done.$CLRX"; fi
-
-exit 0

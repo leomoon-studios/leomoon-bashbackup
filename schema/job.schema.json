@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BashBackup YAML job",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "archive"],
+  "properties": {
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"},
+    "backup": {
+      "type": "object", "additionalProperties": false, "required": ["paths"],
+      "properties": {
+        "paths": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/absolutePath"}},
+        "exclude": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonemptyLine"}}
+      }
+    },
+    "archive": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "directory": {"$ref": "#/$defs/absolutePath", "default": "/bashbackup/backups"},
+        "keep": {"type": "integer", "minimum": 1, "default": 7},
+        "compression": {"type": "integer", "minimum": 0, "maximum": 9, "default": 5},
+        "encryption": {"enum": ["aes256", "none"], "default": "aes256"},
+        "password": {"$ref": "#/$defs/archivePassword"}
+      },
+      "if": {"required": ["encryption"], "properties": {"encryption": {"const": "none"}}},
+      "then": {"not": {"required": ["password"]}},
+      "else": {"required": ["password"]}
+    },
+    "database": {
+      "type": "object", "additionalProperties": false, "required": ["name", "user", "password"],
+      "properties": {
+        "type": {"const": "mysql", "default": "mysql"},
+        "host": {"$ref": "#/$defs/nonemptyLine", "default": "localhost"},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 3306},
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"},
+        "user": {"$ref": "#/$defs/nonemptyLine"},
+        "password": {"$ref": "#/$defs/nonemptyLine"}
+      }
+    },
+    "upload": {
+      "oneOf": [
+        {"$ref": "#/$defs/uploadTarget"},
+        {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/uploadTarget"}}
+      ]
+    },
+    "notifications": {
+      "type": "object", "additionalProperties": false, "required": ["email"],
+      "properties": {
+        "email": {
+          "type": "object", "additionalProperties": false, "required": ["from", "to"],
+          "properties": {
+            "from": {"$ref": "#/$defs/emailAddress"},
+            "to": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/emailAddress"}}
+          }
+        }
+      }
+    },
+    "prepare": {
+      "type": "object", "additionalProperties": false, "required": ["command", "source_from_stdout"],
+      "properties": {
+        "command": {
+          "type": "array", "minItems": 1,
+          "prefixItems": [{"$ref": "#/$defs/absolutePath"}],
+          "items": {"$ref": "#/$defs/nonemptyLine"}
+        },
+        "source_from_stdout": {"const": true},
+        "cleanup_on_success": {"type": "boolean", "default": true},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 86400, "default": 1200}
+      }
+    }
+  },
+  "anyOf": [{"required": ["backup"]}, {"required": ["database"]}, {"required": ["prepare"]}],
+  "$defs": {
+    "archivePassword": {"type": "string", "minLength": 1, "maxLength": 99, "pattern": "^[ -~]+$"},
+    "nonemptyLine": {"type": "string", "minLength": 1, "pattern": "^[^\\u0000\\r\\n]+$"},
+    "absolutePath": {"type": "string", "pattern": "^/[^\\u0000\\r\\n]*$"},
+    "emailAddress": {"type": "string", "pattern": "^[A-Za-z0-9_.+%-]+@[A-Za-z0-9.-]+$"},
+    "uploadTarget": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["type", "remote", "config"],
+          "properties": {
+            "type": {"const": "rclone"},
+            "remote": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+:[^\\u0000\\r\\n]*$"},
+            "config": {"$ref": "#/$defs/absolutePath"},
+            "path": {"$ref": "#/$defs/absolutePath", "default": "/bashbackup/bin/rclone"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["type", "token"],
+          "properties": {
+            "type": {"const": "dropbox"},
+            "token": {"$ref": "#/$defs/nonemptyLine"},
+            "directory": {"$ref": "#/$defs/absolutePath", "default": "/"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["type", "url", "username", "password"],
+          "properties": {
+            "type": {"const": "ftp"},
+            "url": {"type": "string", "pattern": "^(ftp|ftps)://[^/@\\s?#]+(/[^\\u0000\\r\\n?#]*)?$"},
+            "username": {"$ref": "#/$defs/nonemptyLine"},
+            "password": {"$ref": "#/$defs/nonemptyLine"}
+          }
+        }
+      ]
+    }
+  }
+}
