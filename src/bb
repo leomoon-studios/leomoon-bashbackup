@@ -6,7 +6,7 @@ set +a
 set -o pipefail
 unset BASH_ENV ENV
 
-VERR="4.0.1"
+VERR="4.0.2"
 # Keep dependency selection local to this process and its children. The calling
 # shell and system installations are unchanged. Resolve relative to bb itself.
 BB_SCRIPT=${BASH_SOURCE[0]}
@@ -105,7 +105,7 @@ Usage: /bashbackup/bb --config /bashbackup/jobs/website.yaml [-q] [-v]
        bb --version
 
   --config FILE   Complete protected YAML job; no implicit .env loading.
-  -q, --quiet     Suppress routine output, including verbose paths; keep failures and alerts.
+  -q, --quiet     Suppress all stdout/stderr; preserve exit codes and email alerts.
   -v, --verbose   List included file paths in addition to progress messages.
   -h, --help      Show this help without loading credentials.
   -V, --version   Show the installed version.
@@ -659,7 +659,7 @@ bb_run_job() {
     if [[ $BB_QUIET != true ]]; then printf 'BashBackup: job completed successfully.\n'; fi
 }
 
-bb_main() {
+bb_run_cli() {
     local config= configured=false
     BB_QUIET=false
     BB_VERBOSE=false
@@ -693,6 +693,21 @@ bb_main() {
     BB_WORKER_PID=
     bb_cleanup
     return "$result"
+}
+
+bb_main() {
+    local argument quiet=false
+    # Detect quiet before parsing so even an earlier invalid argument stays silent.
+    for argument in "$@"; do
+        case $argument in -q|--quiet) quiet=true ;; esac
+    done
+    if [[ $quiet == true ]]; then
+        # Function-scoped redirection also covers child diagnostics without
+        # changing the caller's descriptors or suppressing email delivery.
+        bb_run_cli "$@" >/dev/null 2>&1
+    else
+        bb_run_cli "$@"
+    fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

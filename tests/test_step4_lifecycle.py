@@ -133,7 +133,7 @@ if name == 'curl':
                 result = self.run_job(quiet=True)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
-                self.assertIn('during upload', result.stderr)
+                self.assertEqual(result.stderr, '')
                 self.assertTrue(all(path.exists() for path in old))
                 self.assertTrue(self.snapshot.exists())
         self.assertEqual(len([r for r in self.reports() if r['tool'] == 'mail']), 3)
@@ -359,6 +359,50 @@ os.execv(ARCHIVER, [ARCHIVER, *sys.argv[1:]])
         self.assertEqual(list(self.work.iterdir()), [])
         self.assertEqual(list(self.out.glob('.bashbackup.*')), [])
         self.assertTrue(all(p.exists() for p in old))
+
+
+    def test_quiet_archive_failure_still_sends_email(self):
+        self.job['backup']['paths'] = [str(self.root / 'missing-source')]
+        result = self.run_job(quiet=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout + result.stderr, '')
+        mail = [r for r in self.reports() if r['tool'] == 'mail']
+        self.assertEqual(len(mail), 1)
+        self.assertIn('failed during archive', mail[0]['body'])
+
+    def test_quiet_mail_failure_remains_silent_and_keeps_failure_status(self):
+        self.job['upload'] = self.provider('ftp')
+        self.mode.write_text('mail-fail')
+        result = self.run_job(quiet=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout + result.stderr, '')
+        self.assertEqual(len([r for r in self.reports() if r['tool'] == 'mail']), 1)
+
+
+    def test_quiet_interruption_keeps_signal_status_and_sends_email(self):
+        self.mode.write_text('sleep')
+        self.job['upload'] = self.provider('rclone')
+        process = subprocess.Popen([str(self.script), '--config', str(self.config()), '-q'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env, start_new_session=True)
+        try:
+            for _ in range(200):
+                if (self.root / 'started').exists() or process.poll() is not None:
+                    break
+                time.sleep(.025)
+            self.assertTrue((self.root / 'started').exists())
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=8)
+            self.assertEqual(process.returncode, 143)
+            self.assertEqual(out + err, '')
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+        self.assertEqual(list(self.work.iterdir()), [])
+        mail = [r for r in self.reports() if r['tool'] == 'mail']
+        self.assertEqual(len(mail), 1)
+        self.assertIn('failed during interruption', mail[0]['body'])
+
 
 if __name__ == '__main__':
     unittest.main()

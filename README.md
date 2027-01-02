@@ -1,8 +1,8 @@
 # LeoMoon BashBackup
 
-BashBackup 4.0.1 backs up Linux files and MySQL/MariaDB databases into validated ZIP archives, with optional delivery to rclone remotes, Dropbox or FTP. Each job uses one protected YAML configuration file. Passwords and tokens stay out of child-process arguments; deployed runtime logic is Bash.
+BashBackup 4.0.2 backs up Linux files and MySQL/MariaDB databases into validated ZIP archives, with optional delivery to rclone remotes, Dropbox or FTP. Each job uses one protected YAML configuration file. Passwords and tokens stay out of child-process arguments; deployed runtime logic is Bash.
 
-Version 4.0.0 changes the configuration and CLI. Existing 3.x jobs must be migrated before replacing their executable. The 4.0.1 release is being prepared; installation commands referencing its release assets become usable once published.
+Version 4.0.0 changes the configuration and CLI. Existing 3.x jobs must be migrated before replacing their executable. The 4.0.2 release is being prepared; installation commands referencing its release assets become usable once published.
 
 ## What it does
 
@@ -48,7 +48,7 @@ BashBackup checks its required startup tools before reading a job. Database dump
 
 Use `/bashbackup/bb` on both VPS and shared-hosting installations. Its pinned tools live in `/bashbackup/bin`, protected jobs in `/bashbackup/jobs`, and example backups in `/bashbackup/backups`. The job's `archive.directory` controls the actual backup location; uploads copy that local archive and successful runs apply `archive.keep`.
 
-Normal runs print stage progress. Add `-v` or `--verbose` to list included paths; excluded files and file contents are not printed, and terminal control characters in paths are escaped. `-q` or `--quiet` suppresses progress, file listings and success output, even when combined with verbose mode in either order. These flags are CLI options, never YAML settings. Job execution failures still return nonzero and send configured alerts. Startup/configuration failures are reported on stderr before a trusted email configuration is available. No `.env` is sourced, no secret environment fallback is used, and old job/credential flags are rejected.
+Normal runs print stage progress. Add `-v` or `--verbose` to list included paths; excluded files and file contents are not printed, and terminal control characters in paths are escaped. `-q` or `--quiet` suppresses all stdout and stderr on success and failure, even when combined with verbose mode in either order. These flags are CLI options, never YAML settings. Job execution failures still return nonzero and send configured alerts. Startup/configuration failures return status `2`; they are printed only without quiet mode and occur before trusted email settings are available. No `.env` is sourced, no secret environment fallback is used, and old job/credential flags are rejected.
 
 Example website backup:
 
@@ -156,7 +156,7 @@ The runner validates the candidate archive and its destination copy before publi
 
 Use Linux with Bash, GNU coreutils/findutils/tar, gzip, curl, pinned jq 1.8.2, **Mike Farah yq v4.55.1**, and official **7-Zip 26.06** (`7zz` or `7z`). The unrelated Python program named `yq` is not supported. Python is only used by the development tests.
 
-Before reading a job, every run checks for local `bin/yq`, `bin/jq` and either `bin/7zz` or `bin/7z`, plus host `timeout` and `curl`. Missing tools are listed with status `2`, including in quiet mode. The loader verifies yq v4.55.1. Help/version skip these checks. The backup runner does not install tools automatically.
+Before reading a job, every run checks for local `bin/yq`, `bin/jq` and either `bin/7zz` or `bin/7z`, plus host `timeout` and `curl`. Missing tools return status `2`; their names are printed only without quiet mode. The loader verifies yq v4.55.1. Help/version skip these checks. The backup runner does not install tools automatically.
 
 Additional tools are needed only by jobs using them:
 
@@ -190,12 +190,12 @@ Choose the package matching the **target host**, using `uname -m`: `x86_64` mean
 └── licenses/  # bundled tool notices
 ```
 
-Download the correct tarball and checksum on the server or your own computer. Version 4.0.1 is being prepared; release URLs work once published. If hosting blocks downloads, upload these two files with SFTP/cPanel instead:
+Download the correct tarball and checksum on the server or your own computer. Version 4.0.2 is being prepared; release URLs work once published. If hosting blocks downloads, upload these two files with SFTP/cPanel instead:
 
 ```bash
 (
 set -euo pipefail
-version=4.0.1
+version=4.0.2
 arch=amd64  # Use arm64 for an ARM64 target.
 package="bashbackup-${version}-linux-${arch}"
 curl --fail --location --remote-name "https://github.com/leomoon-studios/leomoon-bashbackup/releases/download/v${version}/${package}.tar.gz"
@@ -208,7 +208,7 @@ tar --extract --gzip --file "${package}.tar.gz" --no-same-owner
 From the extracted directory, run the installer as the account that owns the writable `/bashbackup` tree. Use a root shell on a VPS or the owning SSH account on shared hosting. Keep the extracted release outside `/bashbackup`:
 
 ```bash
-cd bashbackup-4.0.1-linux-amd64  # Or bashbackup-4.0.1-linux-arm64.
+cd bashbackup-4.0.2-linux-amd64  # Or bashbackup-4.0.2-linux-arm64.
 ./install.sh /bashbackup
 ```
 
@@ -311,8 +311,8 @@ Supply `BASHBACKUP_MARIADB_BASE` for real database round trips: a prefix with `b
 Build the two gzip packages and portable checksums:
 
 ```bash
-scripts/package-release.sh v4.0.1 /tmp/bashbackup-release amd64 /tmp/bashbackup-bundle-amd64
-scripts/package-release.sh v4.0.1 /tmp/bashbackup-release arm64 /tmp/bashbackup-bundle-arm64
+scripts/package-release.sh v4.0.2 /tmp/bashbackup-release amd64 /tmp/bashbackup-bundle-amd64
+scripts/package-release.sh v4.0.2 /tmp/bashbackup-release arm64 /tmp/bashbackup-bundle-arm64
 (cd /tmp/bashbackup-release && sha256sum --check bashbackup-*.tar.gz.sha256)
 ```
 

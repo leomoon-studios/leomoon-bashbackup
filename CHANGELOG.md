@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.0.2 (2027-01-01)
+
+- Make `-q` / `--quiet` suppress all stdout and stderr on success and failure, including invalid arguments, configuration errors, missing dependencies and failed notification delivery. Preserve exit codes and configured failure-email attempts.
+- Apply quiet mode regardless of argument order and keep the calling shell's output streams unchanged.
+
 ## 4.0.1 (2027-01-01)
 
 - Show preparation, file collection, archive creation/validation, publication, upload and retention progress during normal runs.

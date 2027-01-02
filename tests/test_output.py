@@ -50,12 +50,12 @@ class OutputTests(BuildFixture, unittest.TestCase):
                 self.assertEqual(result.stdout, '')
                 self.assertEqual(result.stderr, '')
 
-    def test_quiet_verbose_still_reports_failure(self):
+    def test_quiet_verbose_failure_is_silent_with_failure_exit_status(self):
         self.job['backup']['paths'] = [str(self.root / 'missing')]
         result = self.run_job('-v', '-q')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
-        self.assertIn('Job failed during archive', result.stderr)
+        self.assertEqual(result.stderr, '')
         self.assertFalse(list(self.out.glob('*.zip')))
 
     def test_verbose_escapes_terminal_control_characters(self):
@@ -108,3 +108,47 @@ class OutputTests(BuildFixture, unittest.TestCase):
         self.assertNotIn('PRIVATE_SNAPSHOT_CONTENTS', result.stdout + result.stderr)
         self.assertNotIn('PRIVATE_HELPER_DIAGNOSTICS', result.stdout + result.stderr)
         self.assertFalse(snapshot.exists())
+
+
+    def test_quiet_invalid_arguments_are_silent_in_either_order(self):
+        for args in (('--invalid', '-q'), ('-q', '--invalid'), ('--invalid', '--quiet'),
+                     ('--quiet', '--invalid'), ('--config', '-q'), ('-q',), ('--quiet',)):
+            with self.subTest(args=args):
+                result = subprocess.run([str(self.script), *args], capture_output=True,
+                    text=True, env=self.env, timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout + result.stderr, '')
+
+    def test_quiet_configuration_failures_are_silent(self):
+        for mode in ('invalid-yaml', 'permissions', 'missing'):
+            with self.subTest(mode=mode):
+                config = self.jobs / 'bad.yaml'
+                config.write_text('name: [broken' if mode == 'invalid-yaml' else json.dumps(self.job))
+                config.chmod(0o644 if mode == 'permissions' else 0o600)
+                if mode == 'missing':
+                    config.unlink()
+                result = subprocess.run([str(self.script), '--config', str(config), '--quiet'],
+                    capture_output=True, text=True, env=self.env, timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout + result.stderr, '')
+                self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_quiet_help_and_version_are_silent_in_either_order(self):
+        for info in ('--help', '--version'):
+            for args in ((info, '-q'), ('--quiet', info)):
+                with self.subTest(args=args):
+                    result = subprocess.run([str(self.script), *args], capture_output=True,
+                        text=True, env=self.env, timeout=10)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout + result.stderr, '')
+
+    def test_sourced_quiet_run_preserves_status_and_caller_output(self):
+        config = self.jobs / 'missing.yaml'
+        result = subprocess.run(['bash', '-c',
+            'source "$1"; bb_main --config "$2" -q; status=$?; '
+            'printf "caller-output:%s\\n" "$status"; printf "caller-error\\n" >&2',
+            '_', str(self.script), str(config)], capture_output=True,
+            text=True, env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, 'caller-output:2\n')
+        self.assertEqual(result.stderr, 'caller-error\n')
