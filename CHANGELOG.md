@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.1 (2027-01-01)
+
+- Show preparation, file collection, archive creation/validation, publication, upload and retention progress during normal runs.
+- Add `-v` / `--verbose` to list included paths, with terminal control characters escaped and excluded files omitted. File contents, credentials and raw tool diagnostics remain hidden.
+- Keep `-q` / `--quiet` silent on success, including when combined with verbose mode in either order; failures and configured alerts remain enabled.
+
 ## 4.0.0 (2027-01-01)
 
 - Publish self-contained Linux amd64/ARM64 gzip releases containing all pinned tools, checksum manifests and redistribution notices. Target installation is offline, checks architecture/integrity first and preserves jobs/backups; only build-time preparation downloads dependencies.

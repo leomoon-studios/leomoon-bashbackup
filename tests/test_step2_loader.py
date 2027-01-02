@@ -95,7 +95,11 @@ class LoaderTests(unittest.TestCase):
             result = self.run_cli(['--config', *args])
             self.assertEqual(result.returncode, 1)
             self.assertIn('Job failed during archive', result.stderr)
-            self.assertEqual(result.stdout, '')
+            if len(args) == 1:
+                self.assertIn("Collecting backup files.", result.stdout)
+                self.assertNotIn("Including:", result.stdout)
+            else:
+                self.assertEqual(result.stdout, "")
         marker = self.root / 'quiet'
         harness = 'source "$1"; bb_main --config "$2" -q; code=$?; printf "%s" "$BB_QUIET" > "$3"; exit "$code"'
         result = subprocess.run(['bash', '-c', harness, '_', str(self.script), str(path), str(marker)],

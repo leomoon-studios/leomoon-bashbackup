@@ -28,7 +28,7 @@ class ReleaseTests(unittest.TestCase):
         if not (cls.bundle / 'TOOLS.sha256').is_file():
             raise RuntimeError('Set BASHBACKUP_BUNDLE to a prepared, verified tools bundle')
         cls.arch = (cls.bundle / 'ARCHITECTURE').read_text().strip()
-        cls.package_name = f'bashbackup-4.0.0-linux-{cls.arch}'
+        cls.package_name = f'bashbackup-4.0.1-linux-{cls.arch}'
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='bb-release-')
@@ -43,7 +43,7 @@ class ReleaseTests(unittest.TestCase):
         self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', SOURCE_DATE_EPOCH='0')
         self.artifact = self.output / (self.package_name + '.tar.gz')
 
-    def package(self, tag='v4.0.0', env=None):
+    def package(self, tag='v4.0.1', env=None):
         return subprocess.run([str(self.checkout / 'scripts/package-release.sh'), tag,
             str(self.output), self.arch, str(self.bundle)], capture_output=True,
             text=True, env=env or self.env, timeout=40)
@@ -67,9 +67,9 @@ class ReleaseTests(unittest.TestCase):
 
     def test_version_help_and_generic_cron(self):
         result = subprocess.run([str(self.checkout / 'src/bb'), '--version'], capture_output=True, text=True)
-        self.assertEqual(result.stdout, 'BashBackup 4.0.0\n')
+        self.assertEqual(result.stdout, 'BashBackup 4.0.1\n')
         help_text = subprocess.check_output([str(self.checkout / 'src/bb'), '--help'], text=True)
-        for snippet in ('--config', 'website.yaml -q', 'yq v4.55.1', '0600/0400'):
+        for snippet in ('--config', 'website.yaml -q', '--verbose', '-v,', 'yq v4.55.1', '0600/0400'):
             self.assertIn(snippet, help_text)
 
     def test_allowlist_permissions_checksums_and_notice_coverage(self):
@@ -101,12 +101,12 @@ class ReleaseTests(unittest.TestCase):
         before=hashlib.sha256(self.artifact.read_bytes()).hexdigest()
         check=subprocess.run(['sha256sum','--check',self.artifact.name+'.sha256'],cwd=self.output,capture_output=True)
         self.assertEqual(check.returncode,0)
-        self.assertEqual(self.package(tag='4.0.0').returncode,0)
+        self.assertEqual(self.package(tag='4.0.1').returncode,0)
         self.assertEqual(hashlib.sha256(self.artifact.read_bytes()).hexdigest(),before)
         self.assertEqual(list(self.output.glob('.package.*')),[])
 
     def test_bad_tag_and_source_symlink_are_refused(self):
-        for tag in ('v3.1.1','v4.0.0-extra','../v4.0.0'):
+        for tag in ('v3.1.1','v4.0.1-extra','../v4.0.1'):
             self.assertNotEqual(self.package(tag).returncode,0)
         readme=self.checkout/'README.md'
         readme.unlink()

@@ -6,7 +6,7 @@ set +a
 set -o pipefail
 unset BASH_ENV ENV
 
-VERR="4.0.0"
+VERR="4.0.1"
 # Keep dependency selection local to this process and its children. The calling
 # shell and system installations are unchanged. Resolve relative to bb itself.
 BB_SCRIPT=${BASH_SOURCE[0]}
@@ -17,6 +17,7 @@ export PATH="$BB_TOOLS:$PATH"
 BB_WORKSPACE=
 BB_JOB_FILE=
 BB_QUIET=false
+BB_VERBOSE=false
 BB_PREPARED_FILE=
 BB_PENDING_FILE=
 BB_WORKER_PID=
@@ -25,6 +26,19 @@ bb_error() {
     # Never include a supplied value, command, config line or parser stderr.
     printf 'BashBackup: %s\n' "$1" >&2
     return 2
+}
+
+bb_progress() {
+    if [[ $BB_QUIET != true ]]; then
+        printf 'BashBackup: %s\n' "$1"
+    fi
+}
+
+bb_list_path() {
+    if [[ $BB_VERBOSE == true && $BB_QUIET != true ]]; then
+        # Escape control characters in filenames rather than passing raw tool output.
+        printf 'Including: %q\n' "$1"
+    fi
 }
 
 bb_check_dependencies() {
@@ -86,12 +100,13 @@ bb_bounded() {
 
 bb_usage() {
     cat <<'HELP'
-Usage: /bashbackup/bb --config /bashbackup/jobs/website.yaml [-q]
+Usage: /bashbackup/bb --config /bashbackup/jobs/website.yaml [-q] [-v]
        bb --help
        bb --version
 
   --config FILE   Complete protected YAML job; no implicit .env loading.
-  -q, --quiet     Suppress routine output, keeping failures and alerts.
+  -q, --quiet     Suppress routine output, including verbose paths; keep failures and alerts.
+  -v, --verbose   List included file paths in addition to progress messages.
   -h, --help      Show this help without loading credentials.
   -V, --version   Show the installed version.
 
@@ -351,6 +366,7 @@ bb_stage_sources() {
             # Do not silently omit sockets, FIFOs or devices; exclude explicitly.
             return 1
         fi
+        bb_list_path "$source"
     done < "$BB_WORKSPACE/selected"
 }
 
@@ -396,6 +412,7 @@ bb_dump_database() {
     fi
     rm -f -- "$credential"
     [[ -s $sql ]] || { rm -f -- "$sql"; return 1; }
+    bb_list_path "database/$database.sql"
 }
 
 bb_zip_run() {
@@ -440,6 +457,7 @@ bb_build_archive() {
     encryption=$(jq -r '.archive.encryption' "$BB_JOB_FILE") || return 1
     compression=$(jq -r '.archive.compression' "$BB_JOB_FILE") || return 1
     BB_ARCHIVE_NAME=${name}_$(date -u +%Y%m%d-%H%M%S-%N).zip
+    bb_progress 'Creating archive.'
     BB_ARCHIVE_FILE=$BB_WORKSPACE/$BB_ARCHIVE_NAME
     switches+=("-mx=$compression")
     if [[ $encryption == aes256 ]]; then switches+=(-mem=AES256 -p); fi
@@ -449,6 +467,7 @@ bb_build_archive() {
         bb_error 'Archive creation failed; no backup was published.'
         return 1
     fi
+    bb_progress 'Validating archive.'
     if [[ ! -s $BB_ARCHIVE_FILE ]] || ! bb_zip_run t "$BB_ARCHIVE_FILE"; then
         rm -f -- "$BB_ARCHIVE_FILE"
         BB_ARCHIVE_FILE=
@@ -618,14 +637,19 @@ bb_job_failure() {
 
 bb_run_job() {
     BB_STAGE=preparation
+    bb_progress 'Preparing backup.'
     bb_prepare_source 2>/dev/null || { bb_job_failure; return 1; }
     BB_STAGE=archive
+    bb_progress 'Collecting backup files.'
     bb_build_archive 2>/dev/null || { bb_job_failure; return 1; }
     BB_STAGE=publication
+    bb_progress 'Saving validated archive.'
     bb_publish_archive 2>/dev/null || { bb_job_failure; return 1; }
     BB_STAGE=upload
+    bb_progress 'Uploading backups (if configured).'
     bb_uploads 2>/dev/null || { bb_job_failure; return 1; }
     BB_STAGE=retention
+    bb_progress 'Applying local retention.'
     bb_rotate_archives 2>/dev/null || { bb_job_failure; return 1; }
     BB_STAGE=snapshot-cleanup
     if [[ -n $BB_PREPARED_FILE ]] && jq -e '.prepare.cleanup_on_success' "$BB_JOB_FILE" >/dev/null; then
@@ -638,6 +662,7 @@ bb_run_job() {
 bb_main() {
     local config= configured=false
     BB_QUIET=false
+    BB_VERBOSE=false
     while (($#)); do
         case $1 in
             --config)
@@ -649,9 +674,10 @@ bb_main() {
                 shift 2
                 ;;
             -q|--quiet) BB_QUIET=true; shift ;;
+            -v|--verbose) BB_VERBOSE=true; shift ;;
             -h|--help) bb_usage; return 0 ;;
             -V|--version) printf 'BashBackup %s\n' "$VERR"; return 0 ;;
-            *) bb_error 'Unsupported argument. Use --config FILE and optional -q; see --help.'; return 2 ;;
+            *) bb_error 'Unsupported argument. Use --config FILE and optional -q or -v; see --help.'; return 2 ;;
         esac
     done
     [[ $configured == true ]] || { bb_error 'A YAML job is required: use --config FILE.'; return 2; }
